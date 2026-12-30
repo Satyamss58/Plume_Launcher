@@ -1,16 +1,19 @@
 {
   "schema": 1, "id": "classic", "name": "Plume Classic",
+  "style": {
+    "space": { "titleGap": 12 }
+  },
   "layout": {
-    "type": "column", "padding": [27, 48, 32, 48],
+    "type": "column", "padding": [24, 48, 24, 48],
     "children": [
       { "type": "stack", "width": "fill", "children": [
         { "type": "row", "width": "fill", "children": [
           { "component": "clock", "weight": 1 },
           { "component": "topBar" } ]},
         { "component": "cue", "gravity": "top|center_horizontal" } ]},
-      { "type": "spacer", "weight": 1 },
-      { "component": "apps", "width": "fill" },
-      { "component": "cards", "width": "fill" }
+      { "type": "stack", "width": "fill", "weight": 1, "children": [
+        { "component": "apps", "items": "grid", "columns": "auto", "dock": true, "width": "fill", "height": "fill" },
+        { "component": "cards", "followDock": true, "width": "fill", "gravity": "top" } ] }
     ]
   }
 }

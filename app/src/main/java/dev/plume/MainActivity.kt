@@ -519,7 +519,10 @@ class MainActivity : Activity() {
 
     /** The rows over the Home that is in the tree now, and what follows their scrolling. */
     private fun setUpRows() {
-        for (v in listOfNotNull(layout.appScroll, layout.watchScroll, layout.allApps)) v.setOnScrollChangeListener { _, _, _, _, _ -> glass.kick(150) }
+        for (v in listOfNotNull(layout.appScroll, layout.watchScroll, layout.allApps)) v.setOnScrollChangeListener { view, _, scrollY, _, _ ->
+            glass.kick(150)
+            if (view === layout.appScroll) homeCards.onDockScroll(scrollY)
+        }
         homeApps = AppRow(this, layout.appRow, layout.appScroll)
         homeCards = WatchRow(this, layout.watchRow, layout.watchTitle, layout.watchScroll)
         homeTop = TopRow(this, layout.topBar, layout.topIcons)
@@ -817,6 +820,7 @@ class MainActivity : Activity() {
         if (appsDirty) refreshApps() else if (homeApps.host?.childCount == 0) homeApps.renderApps()
         restoreHomeRef() // a recreate's saved focus/scroll lands now the window is attached (cards follow in WatchRow)
         checkIconPack()
+        watchListings(true)
         homeCards.refreshWatchNext()
         showWeather()
         ui.removeCallbacks(weatherTick)
@@ -852,7 +856,10 @@ class MainActivity : Activity() {
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
-        if (code != MEDIA_REQUEST) return homeCards.refreshWatchNext()
+        if (code != MEDIA_REQUEST) {
+            watchListings(true)
+            return homeCards.refreshWatchNext()
+        }
         if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) afterPhotoAccess?.invoke()
         else toast(getString(R.string.photos_permission), long = true)
     }
@@ -867,9 +874,39 @@ class MainActivity : Activity() {
         }
     }
 
+    private val watchReload = Runnable { if (resumed && !isDestroyed) homeCards.refreshWatchNext() }
+    private var watchObserver: ContentObserver? = null
+
+    private fun watchListings(on: Boolean) {
+        if (on && watchObserver == null && checkSelfPermission(TV_LISTINGS) == PackageManager.PERMISSION_GRANTED) {
+            val observer = object : ContentObserver(ui) {
+                override fun onChange(selfChange: Boolean) {
+                    ui.removeCallbacks(watchReload)
+                    ui.postDelayed(watchReload, 600L)
+                }
+            }
+            var watchNextAdded = false
+            try {
+                contentResolver.registerContentObserver(android.media.tv.TvContract.WatchNextPrograms.CONTENT_URI, true, observer)
+                watchNextAdded = true
+                contentResolver.registerContentObserver(android.media.tv.TvContract.PreviewPrograms.CONTENT_URI, true, observer)
+                watchObserver = observer
+            } catch (_: RuntimeException) {
+                if (watchNextAdded) contentResolver.unregisterContentObserver(observer)
+            }
+        } else if (!on) {
+            ui.removeCallbacks(watchReload)
+            watchObserver?.let {
+                try { contentResolver.unregisterContentObserver(it) } catch (_: Exception) {}
+                watchObserver = null
+            }
+        }
+    }
+
     override fun onPause() {
         if (ready) {
             resumed = false
+            watchListings(false)
             parts?.stop()
             isl.stop()
             CueOverlay.home(false)
@@ -1636,7 +1673,7 @@ class MainActivity : Activity() {
         }
         if (homeApps.editing && homeApps.editKey(e, confirm)) return true
         // Per channel: Down on a card shows the next row, Up the one before (Up on the first goes to the apps).
-        if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0 && homeCards.cardsMode() == ShowRows.PER_CHANNEL && settingsScrim.visibility != View.VISIBLE &&
+        if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0 && !homeCards.followDock && homeCards.cardsMode() == ShowRows.PER_CHANNEL && settingsScrim.visibility != View.VISIBLE &&
             allApps.visibility != View.VISIBLE && currentFocus?.getTag(R.id.watchRow) is Prog &&
             (e.keyCode == KeyEvent.KEYCODE_DPAD_DOWN || e.keyCode == KeyEvent.KEYCODE_DPAD_UP) &&
             homeCards.pageSource(if (e.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) 1 else -1)

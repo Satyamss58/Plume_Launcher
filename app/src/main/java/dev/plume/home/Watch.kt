@@ -17,7 +17,8 @@ internal const val ROW_CARDS = 20 // the most cards a row holds
  */
 internal class Prog(val title: String, val sub: String, val progress: Int, val image: String?, val intent: String?, val pkg: String?,
                     val group: String? = pkg, val wallpaperArt: List<String> = emptyList(), val tmdbType: String? = null,
-                    val episode: String? = null, val left: String? = null) {
+                    val episode: String? = null, val left: String? = null,
+                    val continueWatching: Boolean = true, val channel: String? = null) {
     /** How much is watched, 0-1; null when nothing is. */
     val share: Float? get() = (progress / 100f).takeIf { progress > 0 }
     /** The picture for a theme: wide art first. */
@@ -25,8 +26,9 @@ internal class Prog(val title: String, val sub: String, val progress: Int, val i
 }
 /** One row of cards you can switch to: Watch Next, or one app channel that is on. */
 internal class CardSource(val key: String, val title: String)
-/** What the shows row holds: the [sources] it is split in (none when mixed), the one on show and its cards. */
-internal class Cards(val sources: List<CardSource>, val current: CardSource?, val list: List<Prog>, val ahead: List<String> = emptyList())
+/** What the shows row holds: the [sources] it is split in (none when mixed), the one on show, its cards, and per-app cards for the dock shelf. */
+internal class Cards(val sources: List<CardSource>, val current: CardSource?, val list: List<Prog>, val ahead: List<String> = emptyList(),
+                     val byApp: Map<String, List<Prog>> = emptyMap())
 
 /**
  * Sort key of a Watch Next row: what you started comes before suggestions (types other than 0, "continue"), then
@@ -108,29 +110,92 @@ internal fun splitCards(sources: List<Pair<ShowRows.Source, List<Pair<Long, Prog
     return Cards(rows.map { CardSource(it.first.key, it.first.title) }, current?.let { CardSource(it.first.key, it.first.title) }, current?.second ?: emptyList(), ahead)
 }
 
+private val YOUTUBE_APPS = setOf(
+    "com.google.android.youtube.tv",
+    "com.teamsmart.videomanager.tv",
+    "com.liskovsoft.smarttubetv.beta",
+    "com.liskovsoft.smarttubetv",
+    "com.liskovsoft.videomanager",
+    "io.gh.reisxd.tizentube.cobalt",
+)
+private val SUBSCRIPTION_NAMES = setOf("subscriptions", "abonelikler", "abos", "abonnements", "suscripciones", "inscrições", "подписки")
+private val CHART_NAMES = setOf("trending", "trendler", "trends", "tendances", "tendencias", "em alta", "в тренде")
+
+/** Channel order matching CaenOS: Continue Watching first, then viewer-chosen Subscriptions, other rows, and generic charts last. */
+internal fun channelRank(name: String?, appLink: String? = null): Int {
+    val key = name.orEmpty().trim().lowercase(java.util.Locale.ROOT)
+    return when {
+        key == "continue watching" -> 0
+        appLink?.contains("/feed/subscriptions") == true || key in SUBSCRIPTION_NAMES -> 1
+        key in CHART_NAMES -> 3
+        else -> 2
+    }
+}
+
+/** YouTube's generic /topic/music row shows the same mixes for everyone rather than what the viewer watched. */
+internal fun isYoutubeMusicTopic(pkg: String?, appLink: String?): Boolean =
+    pkg in YOUTUBE_APPS && appLink?.contains("/topic/music") == true
+
+/** Subtitle line: S/E + time left when available, else episode title or short description (like CaenOS). */
+internal fun programSubtitle(seasonEpisode: String?, episodeTitle: String?, shortDescription: String?, left: String?, title: String): String {
+    val detail = seasonEpisode
+        ?: episodeTitle?.trim()?.takeIf { it.isNotEmpty() && !it.equals(title, ignoreCase = true) }
+        ?: shortDescription?.trim()?.takeIf { it.isNotEmpty() && !it.equals(title, ignoreCase = true) }
+    return listOfNotNull(detail, left).joinToString(" - ")
+}
+
+/**
+ * Per-app Continue Watching lists for the dock shelf: combines Watch Next (respecting [off]) and app preview channels,
+ * grouped by package, Continue Watching items ahead of suggestions, newest first, deduplicated, each capped at [ROW_CARDS].
+ */
+internal fun appCards(watchNext: List<Pair<Long, Prog>>, channels: List<Pair<Long, Prog>>, off: Set<String>): Map<String, List<Prog>> =
+    (watchNext.filter { it.second.pkg !in off } + channels)
+        .filter { it.second.pkg != null }
+        .groupBy { it.second.pkg!! }
+        .mapValues { (_, items) ->
+            items.sortedWith(compareByDescending<Pair<Long, Prog>> { it.second.continueWatching }.thenByDescending { it.first })
+                .map { it.second }
+                .distinctBy { it.intent ?: it.title }
+                .take(ROW_CARDS)
+        }
+
 internal fun channelKey(pkg: String, name: String) = "$pkg/$name"
 
 internal fun hideKey(pkg: String?, title: String) = "$pkg/$title"
 
-/** Continue Watching data from the TV provider: Watch Next and the app channels that are on. Holds what the last read found. */
+/** Continue Watching data from the TV provider: Watch Next and app preview channels. Holds what the last read found. */
 internal class Watch(private val context: Context, private val prefs: SharedPreferences) {
     /**
-     * Two sources, same columns:
-     * 1. The system Watch Next list (Netflix etc.), newest engagement first.
-     * 2. Apps' own home-screen channels the user switched on (see [channelOn]); ones named "Continue Watching"
-     *    are on to start with. Stremio publishes one (with progress and an autoPlay resume link) instead of
-     *    using Watch Next, so signing in to Stremio on the TV is all it takes. Channel rows sort by their own
-     *    last-watched time when the app sets one, else by the time the app was last opened from Plume, see [channelSortKey].
-     * Newest first across apps, each app's [PER_APP] newest ahead of the rest, so one app with ten shows can't bury the others.
+     * Reads Watch Next and app preview channels.
+     * When [allChannels] is true (dock shelf / `followDock`, matching CaenOS), ALL `TYPE_PREVIEW` channels are read
+     * including channels/programs marked `browsable = 0` (on Xiaomi and many Google TV boxes the stock launcher never
+     * marked them browsable, yet apps still keep them filled).
      */
-    fun query(apps: List<App>, mode: String): Cards {
+    fun query(apps: List<App>, mode: String, allChannels: Boolean = false): Cards {
         val hidden = prefs.getStringSet("hidden_watch", emptySet())!!
         val watchNextOn = WATCH_NEXT !in prefs.getStringSet("ch_flip", emptySet())!!
-        val watchNext = if (watchNextOn) readPrograms(TvContract.WatchNextPrograms.CONTENT_URI, hidden) else emptyList()
+        val watchNext = if (watchNextOn) readPrograms(TvContract.WatchNextPrograms.CONTENT_URI, hidden,
+            includeUnbrowsable = allChannels, continueWatching = true) else emptyList()
+        val off = prefs.getStringSet("cw_off", emptySet())!!
+        if (allChannels) {
+            val preview = allPreviewChannels()
+            val channels = preview.flatMap { (id, pkg, name, appLink) ->
+                val display = if (appLink?.contains("/feed/subscriptions") == true && channelRank(name, appLink) != 1) "Subscriptions" else name
+                val isCw = display.equals("Continue Watching", ignoreCase = true)
+                readPrograms(TvContract.buildPreviewProgramsUriForChannel(id), hidden, "ch$id",
+                    includeUnbrowsable = true, continueWatching = isCw, channel = display.takeUnless { isCw })
+                    .also { rows ->
+                        if (rows.isEmpty()) android.util.Log.d("Plume", "preview channel empty: $pkg/$name ($id)")
+                    }
+            }
+            val byApp = appCards(watchNext, channels, off)
+            publishingPkgs = (watchNext + channels).mapNotNull { it.second.pkg }.toSet()
+            android.util.Log.i("Plume", "dock shelf: ${watchNext.size} watchNext, ${channels.size} preview from ${preview.size} channels, ${byApp.size} apps")
+            return Cards(emptyList(), null, mixedCards(watchNext, channels, off), byApp = byApp)
+        }
         val on = continueChannels()
         autoRowName = if (watchNextOn) null
             else on.map { it.third }.distinct().singleOrNull()?.takeUnless { it.equals("Continue Watching", ignoreCase = true) }
-        val off = prefs.getStringSet("cw_off", emptySet())!!
         if (mode != ShowRows.MIXED) return split(apps, watchNext, on, hidden, off)
         val channels = on.flatMap { (id) ->
             readPrograms(TvContract.buildPreviewProgramsUriForChannel(id), hidden, "ch$id")
@@ -138,43 +203,64 @@ internal class Watch(private val context: Context, private val prefs: SharedPref
         val all = watchNext + channels
         android.util.Log.i("Plume", "continue watching: ${watchNext.size} from Watch Next, ${channels.size} from ${on.size} channels")
         publishingPkgs = all.mapNotNull { it.second.pkg }.toSet()
-        return Cards(emptyList(), null, mixedCards(watchNext, channels, off))
+        return Cards(emptyList(), null, mixedCards(watchNext, channels, off), byApp = appCards(watchNext, channels, off))
     }
 
     private fun split(apps: List<App>, watchNext: List<Pair<Long, Prog>>, on: List<Triple<Long, String, String>>, hidden: Set<String>, off: Set<String>): Cards {
         val label = apps.associate { it.pkg to it.label }
-        val sources = listOf(ShowRows.Source(WATCH_NEXT, context.getString(R.string.watch_next_tab), ShowRows.Kind.WATCH_NEXT) to watchNext) +
-            on.distinctBy { (_, p, n) -> channelKey(p, n) }.map { (id, p, n) ->
-                val kind = if (n.equals("Continue Watching", ignoreCase = true)) ShowRows.Kind.CONTINUE else ShowRows.Kind.OTHER
-                // The app list can still be empty on the first read after a start: ask the package manager, or the name loses its app.
-                val app = appName(context.packageManager, label, p)
-                ShowRows.Source(channelKey(p, n), if (n == app || app.isNullOrBlank()) n else "$app · $n", kind) to
-                    readPrograms(TvContract.buildPreviewProgramsUriForChannel(id), hidden, "ch$id")
-            }
+        val channelRows = on.distinctBy { (_, p, n) -> channelKey(p, n) }.map { (id, p, n) ->
+            val kind = if (n.equals("Continue Watching", ignoreCase = true)) ShowRows.Kind.CONTINUE else ShowRows.Kind.OTHER
+            // The app list can still be empty on the first read after a start: ask the package manager, or the name loses its app.
+            val app = appName(context.packageManager, label, p)
+            ShowRows.Source(channelKey(p, n), if (n == app || app.isNullOrBlank()) n else "$app · $n", kind) to
+                readPrograms(TvContract.buildPreviewProgramsUriForChannel(id), hidden, "ch$id")
+        }
+        val sources = listOf(ShowRows.Source(WATCH_NEXT, context.getString(R.string.watch_next_tab), ShowRows.Kind.WATCH_NEXT) to watchNext) + channelRows
         publishingPkgs = sources.flatMap { (_, items) -> items.mapNotNull { it.second.pkg } }.toSet()
-        return splitCards(sources, off, prefs.getString("cards_src", null))
+        val cards = splitCards(sources, off, prefs.getString("cards_src", null))
+        val byApp = appCards(watchNext, channelRows.flatMap { it.second }, off)
+        return Cards(cards.sources, cards.current, cards.list, cards.ahead, byApp)
     }
 
     /** Apps last seen publishing, so the settings list includes them even without the permission check. */
     @Volatile var publishingPkgs = emptySet<String>()
 
-    /** Every other app's home-screen channel as (id, package, name); empty where Android won't let us read them. */
-    fun appChannels(): List<Triple<Long, String, String>> = try {
-        val out = ArrayList<Triple<Long, String, String>>()
-        context.contentResolver.query(TvContract.Channels.CONTENT_URI, null, null, null, null)?.use { c ->
-            val name = c.getColumnIndex("display_name")
-            val pkg = c.getColumnIndex("package_name")
-            val id = c.getColumnIndex("_id")
+    private data class ChannelInfo(val id: Long, val pkg: String, val name: String, val appLink: String?)
+
+    /** Every other app's preview channel as (id, package, name, appLink), using an explicit projection like CaenOS. */
+    private fun queryPreviewChannels(): List<ChannelInfo> = try {
+        val cols = arrayOf(
+            TvContract.Channels._ID,
+            TvContract.Channels.COLUMN_TYPE,
+            TvContract.Channels.COLUMN_DISPLAY_NAME,
+            TvContract.Channels.COLUMN_PACKAGE_NAME,
+            TvContract.Channels.COLUMN_APP_LINK_INTENT_URI,
+        )
+        val out = ArrayList<ChannelInfo>()
+        context.contentResolver.query(TvContract.Channels.CONTENT_URI, cols, null, null, null)?.use { c ->
             while (c.moveToNext()) {
-                val p = c.getString(pkg) ?: continue
-                val n = c.getString(name) ?: continue
-                if (p != context.packageName) out += Triple(c.getLong(id), p, n)
+                val type = c.getString(1)
+                if (type != null && type != TvContract.Channels.TYPE_PREVIEW) continue
+                val p = c.getString(3) ?: continue
+                val n = c.getString(2) ?: continue
+                val link = if (c.isNull(4)) null else c.getString(4)
+                if (p != context.packageName) out += ChannelInfo(c.getLong(0), p, n, link)
             }
         }
         out
     } catch (e: Exception) {
+        android.util.Log.w("Plume", "channels query failed ($e)")
         emptyList()
     }
+
+    /** Every other app's home-screen channel as (id, package, name); empty where Android won't let us read them. */
+    fun appChannels(): List<Triple<Long, String, String>> = queryPreviewChannels().map { Triple(it.id, it.pkg, it.name) }
+
+    /** All preview channels ordered by relevance (Continue Watching, Subscriptions, other rows, charts), skipping YouTube generic music mixes. */
+    private fun allPreviewChannels(): List<ChannelInfo> =
+        queryPreviewChannels()
+            .filterNot { isYoutubeMusicTopic(it.pkg, it.appLink) }
+            .sortedBy { channelRank(it.name, it.appLink) }
 
     private fun continueChannels(): List<Triple<Long, String, String>> {
         val flipped = prefs.getStringSet("ch_flip", emptySet())!!
@@ -190,25 +276,35 @@ internal class Watch(private val context: Context, private val prefs: SharedPref
      * watch_next_programs, so the whole query failed and Continue Watching stayed empty.
      * weight exists only for preview programs; watch_next_type and the engagement time only for Watch Next.
      */
-    private fun programColumns(uri: Uri): Array<String> {
+    private fun programColumns(uri: Uri, withDescriptions: Boolean): Array<String> {
         val common = arrayOf("browsable", "title", "package_name", "season_display_number", "episode_display_number",
             "duration_millis", "last_playback_position_millis", "thumbnail_uri", "poster_art_uri", "poster_art_aspect_ratio",
-            "type", "intent_uri")
+            "type", "intent_uri") + if (withDescriptions) arrayOf("episode_title", "short_description") else emptyArray()
         return if (uri.pathSegments.firstOrNull() == TvContract.WatchNextPrograms.CONTENT_URI.pathSegments.first())
             common + arrayOf("watch_next_type", "last_engagement_time_utc_millis")
         else common + "weight"
     }
 
     /** Pairs of (sort key, item), see [watchSortKey]; a [group] is a channel, its rows sorted by [channelSortKey] and [byWeight]. */
-    fun readPrograms(uri: Uri, hidden: Set<String>, group: String? = null): List<Pair<Long, Prog>> {
+    fun readPrograms(uri: Uri, hidden: Set<String>, group: String? = null,
+                     includeUnbrowsable: Boolean = false, continueWatching: Boolean = true, channel: String? = null): List<Pair<Long, Prog>> {
         val out = ArrayList<Triple<Long, Long, Prog>>()
-        val cursor = context.contentResolver.query(uri, programColumns(uri), null, null, null)
+        val cursor = try {
+            context.contentResolver.query(uri, programColumns(uri, withDescriptions = true), null, null, null)
+        } catch (e: Exception) {
+            try {
+                context.contentResolver.query(uri, programColumns(uri, withDescriptions = false), null, null, null)
+            } catch (fallback: Exception) {
+                android.util.Log.w("Plume", "TV provider query failed for $uri ($fallback)")
+                return emptyList()
+            }
+        }
         if (cursor == null) android.util.Log.w("Plume", "no TV provider answer for $uri") // provider hidden from us or missing
         cursor?.use { c ->
             fun str(col: String) = c.getColumnIndex(col).let { if (it < 0 || c.isNull(it)) null else c.getString(it) }
             fun num(col: String) = c.getColumnIndex(col).let { if (it < 0 || c.isNull(it)) 0L else c.getLong(it) }
             while (c.moveToNext()) {
-                if (str("browsable") == "0") continue
+                if (!includeUnbrowsable && str("browsable") == "0") continue
                 val title = str("title") ?: continue
                 if (hideKey(str("package_name"), title) in hidden) continue
                 val season = displayNumber(str("season_display_number"))
@@ -218,7 +314,7 @@ internal class Watch(private val context: Context, private val prefs: SharedPref
                 val number = if (season != null && episode != null) context.getString(R.string.season_episode, season, episode) else null
                 // Under a second in means "not really started": no "time left", no bar.
                 val left = if (duration > 0 && position in 1000 until duration) timeLeft(duration - position) else null
-                val sub = listOfNotNull(number, left).joinToString(" - ")
+                val sub = programSubtitle(number, str("episode_title"), str("short_description"), left, title)
                 val progress = if (duration > 0 && position >= 1000) (position * 100 / duration).toInt().coerceIn(0, 100) else 0
                 val pkg = str("package_name")
                 val thumbnail = str("thumbnail_uri")
@@ -232,7 +328,8 @@ internal class Watch(private val context: Context, private val prefs: SharedPref
                     else -> ""
                 }
                 val prog = Prog(title, sub, progress, thumbnail ?: poster, str("intent_uri"), pkg, group ?: pkg,
-                    listOfNotNull(widePoster, thumbnail).distinct(), tmdbType, number, left)
+                    listOfNotNull(widePoster, thumbnail).distinct(), tmdbType, number, left,
+                    continueWatching = continueWatching || progress > 0, channel = channel)
                 val engaged = num("last_engagement_time_utc_millis")
                 out += Triple(num("weight"),
                     if (group == null) watchSortKey(num("watch_next_type"), engaged) else channelSortKey(engaged, prefs.getLong("t_$pkg", 0)), prog)

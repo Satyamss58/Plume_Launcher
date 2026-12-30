@@ -58,7 +58,7 @@ class ThemeFileTest {
     private fun spaceWith(space: String) = classic().put("style", JSONObject("""{"space":$space}"""))
 
     @Test fun titleGapParsesAndDefaultsToSixteen() {
-        assertEquals(16, parse(classic()).style.space.titleGap) // Classic has no style block
+        assertEquals(12, parse(classic()).style.space.titleGap)
         val space = parse(spaceWith("""{"titleGap":24}""")).style.space
         assertEquals(24, space.titleGap)
         assertEquals(16, space.gridGap)
@@ -82,38 +82,50 @@ class ThemeFileTest {
 
         val root = pack.layout
         assertEquals(NodeType.COLUMN, root.type)
-        assertEquals(Insets(27, 48, 32, 48), root.padding)
-        assertEquals(listOf("stack", "spacer", "apps", "cards"), root.children.map { it.name })
+        assertEquals(Insets(24, 48, 24, 48), root.padding)
+        assertEquals(listOf("stack", "stack"), root.children.map { it.name })
 
-        val stack = root.children[0]
-        assertEquals(NodeType.STACK, stack.type)
-        assertEquals(Size.FILL, stack.width)
-        assertEquals(listOf("row", "cue"), stack.children.map { it.name })
+        val header = root.children[0]
+        assertEquals(NodeType.STACK, header.type)
+        assertEquals(Size.FILL, header.width)
+        assertEquals(listOf("row", "cue"), header.children.map { it.name })
 
-        val row = stack.children[0]
+        val row = header.children[0]
         assertEquals(Size.FILL, row.width)
         assertEquals(listOf("clock", "topBar"), row.children.map { it.name })
         assertEquals(1, row.children[0].weight)
         assertEquals(Component.CLOCK, row.children[0].component)
         assertEquals(Component.TOP_BAR, row.children[1].component)
 
-        val cue = stack.children[1]
+        val cue = header.children[1]
         assertEquals(Component.CUE, cue.component)
         assertEquals(Gravity(Horizontal.CENTER_HORIZONTAL, Vertical.TOP), cue.gravity)
 
-        val spacer = root.children[1]
-        assertEquals(NodeType.SPACER, spacer.type)
-        assertEquals(1, spacer.weight)
+        val body = root.children[1]
+        assertEquals(NodeType.STACK, body.type)
+        assertEquals(Size.FILL, body.width)
+        assertEquals(1, body.weight)
+        assertEquals(listOf("apps", "cards"), body.children.map { it.name })
 
-        val apps = root.children[2]
+        val apps = body.children[0]
         assertEquals(Component.APPS, apps.component)
-        assertEquals(Items.ROW, apps.items)
+        assertEquals(Items.GRID, apps.items)
+        assertEquals(AUTO_COLUMNS, apps.columns)
+        assertEquals(true, apps.dock)
         assertEquals(Size.FILL, apps.width)
+        assertEquals(Size.FILL, apps.height)
 
-        val cards = root.children[3]
+        val cards = body.children[1]
         assertEquals(Component.CARDS, cards.component)
+        assertEquals(true, cards.followDock)
         assertEquals(Size.FILL, cards.width)
+        assertEquals(Gravity(vertical = Vertical.TOP), cards.gravity)
         assertEquals(null, cards.show)
+    }
+
+    @Test fun dockIsOnlyAllowedOnGridApps() {
+        rejectedLayout("""{"type":"column","children":[{"component":"apps","items":"row","dock":true,"width":"fill"}]}""", "dock", "grid")
+        rejectedLayout("""{"type":"column","children":[{"component":"apps","items":"column","dock":true,"height":200}]}""", "dock", "grid")
     }
 
     @Test fun omittedOptionalFieldsTakeTheirDefaults() {

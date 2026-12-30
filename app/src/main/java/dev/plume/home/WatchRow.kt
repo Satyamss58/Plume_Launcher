@@ -99,9 +99,16 @@ internal const val CARD_MIN_DP = 180
 /** How long the selection rests on a show before its picture stands in for the wallpaper. */
 private const val COVER_REST_MS = 300L
 
+/** Short wait while flying horizontally along the dock so intermediate apps do not churn card views. */
+private const val DOCK_SWITCH_MS = 85L
+
+/** Visible gap between the bottom of the Continue Watching shelf and the top of the dock band, in dp. */
+private const val DOCK_SHELF_GAP_DP = 16
+
 class WatchRow(private val a: MainActivity, line: LinearLayout?, internal val title: CrossfadeLabel?, internal val scroll: View?) {
     private val cardsNode = a.component(Component.CARDS)
-    internal val overlay = cardsNode?.parent == NodeType.STACK
+    internal val followDock = cardsNode?.followDock == true
+    internal val overlay = cardsNode?.parent == NodeType.STACK && !followDock
     internal var revealedFrom: String? = null
     internal var revealedFromCue = false
     internal val titleAlpha = title?.alpha ?: 1f // the row title's own alpha from the layout, read before placeRow fades it
@@ -111,6 +118,13 @@ class WatchRow(private val a: MainActivity, line: LinearLayout?, internal val ti
     internal var cardSources = emptyList<CardSource>() // By title and Per channel: the sources the shows row is split in
     internal var cardCurrent: CardSource? = null
     internal var watchList = emptyList<Prog>()
+    internal var watchByApp = emptyMap<String, List<Prog>>() // per-app feeds for followDock
+    private var dockAppPkg: String? = null // focused dock app package
+    private var shownDockPkg: String? = null // app whose feed is currently rendered in the shelf
+    internal var shelfVisible = false
+    private var shelfScrolledDown = false
+    private var shelfRestY = 0f
+    private val dockSwitch = Runnable { applyDockShelf(animate = true) }
     internal var switching = false // the next list is another source of the same row: its cards are swapped in place
     internal val loading = java.util.Collections.synchronizedSet(HashSet<String>())
     internal var cardsPage = false
@@ -171,7 +185,10 @@ class WatchRow(private val a: MainActivity, line: LinearLayout?, internal val ti
         // Cards built before the first layout used the screen formula. When the box's real width arrives, resize them
         // in place, as the apps grid does: no rebuild, so focus, the last card and the scroll all stay as they are.
         scroll?.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
-            if (right - left != oldRight - oldLeft) host?.let { fitCards(it) }
+            if (right - left != oldRight - oldLeft) {
+                host?.let { fitCards(it) }
+                if (followDock) syncDockPadding()
+            }
         }
     }
 
@@ -235,6 +252,7 @@ class WatchRow(private val a: MainActivity, line: LinearLayout?, internal val ti
     internal fun first(): View? {
         val watchScroll = scroll ?: return null
         val watchRow = host ?: return null
+        if (followDock && !shelfVisible) return null
         return if (watchScroll.visibility != View.VISIBLE) null
             else view?.at(selected) ?: lastCard?.takeIf { it.isAttachedToWindow } ?: (watchRow.getChildAt(0) as? ViewGroup)?.getChildAt(0)
     }
@@ -267,7 +285,7 @@ class WatchRow(private val a: MainActivity, line: LinearLayout?, internal val ti
     /** §4.5's cards row: its title and its cards, entered by the Q4 rule, with the cards' own Up/Down and edges. */
     internal fun stop() = Stop<View>(
         id = a.component(Component.CARDS)?.name ?: "cards",
-        box = { contentBox(scroll)?.takeIf { watchList.isNotEmpty() && !(overlay && rowShow() == "down" && !rowOut) } },
+        box = { contentBox(scroll)?.takeIf { watchList.isNotEmpty() && (!followDock || shelfVisible) && !(overlay && rowShow() == "down" && !rowOut) } },
         // Q4, the one rule of any theme: Down from the apps lands on the title when it can take focus; any other way in lands on a card.
         entry = { from, key -> if (from == a.component(Component.APPS)?.name && key == KeyEvent.KEYCODE_DPAD_DOWN) titleOrNull() ?: first() else first() },
         owns = { v -> v === title || v.getTag(R.id.watchRow) is Prog },
@@ -286,20 +304,34 @@ class WatchRow(private val a: MainActivity, line: LinearLayout?, internal val ti
     /** Draws the row again from the lists it has (a look change that the cards are built with, such as source icons). */
     internal fun redraw() {
         watchKey = null
-        showWatchNext(Cards(cardSources, cardCurrent, watchList))
+        if (followDock) {
+            shownDockPkg = null
+            applyDockShelf(animate = false)
+            return
+        }
+        showWatchNext(Cards(cardSources, cardCurrent, watchList, byApp = watchByApp))
     }
 
     /** Home is built again: this row starts with the cards of [old], which is gone. The next refresh brings what changed since. */
     internal fun takeOver(old: WatchRow) {
         a.ui.removeCallbacks(old.cover)
+        a.ui.removeCallbacks(old.dockSwitch)
         coverShown = old.coverShown
-        if (old.watchKey == null) {
+        if (old.watchKey == null && old.watchByApp.isEmpty()) {
             restCover()
             return // not read yet
         }
         old.watchKey = null // it builds no more cards
         selected = old.selected
-        showWatchNext(Cards(old.cardSources, old.cardCurrent, old.watchList))
+        watchByApp = old.watchByApp
+        if (followDock) {
+            dockAppPkg = old.dockAppPkg
+            watchKey = old.watchKey
+            syncDockPadding()
+            applyDockShelf(animate = false)
+            return
+        }
+        showWatchNext(Cards(old.cardSources, old.cardCurrent, old.watchList, byApp = old.watchByApp))
     }
 
     internal fun refreshWatchNext() {
@@ -311,11 +343,12 @@ class WatchRow(private val a: MainActivity, line: LinearLayout?, internal val ti
         val watch = a.watchData
         val apps = a.apps
         val mode = cardsMode()
+        val allChannels = followDock
         val handler = Handler(Looper.getMainLooper())
         val rowRef = WeakReference(this)
         a.io.execute {
             val cards = try {
-                watch.query(apps, mode)
+                watch.query(apps, mode, allChannels = allChannels)
             } catch (e: Exception) {
                 android.util.Log.w("Plume", "continue watching failed ($e)")
                 Cards(emptyList(), null, emptyList())
@@ -346,7 +379,7 @@ class WatchRow(private val a: MainActivity, line: LinearLayout?, internal val ti
     internal fun rowName() = with(a) { prefs.getString("row_name", null).orEmpty().ifEmpty { watchData.autoRowName ?: getString(R.string.continue_watching) } }
 
     /** By title with at least two sources: the title is a pill you can select. */
-    internal fun canCycle() = with(a) { cardsMode() == ShowRows.BY_TITLE && cardSources.size > 1 }
+    internal fun canCycle() = with(a) { !followDock && cardsMode() == ShowRows.BY_TITLE && cardSources.size > 1 }
 
     /** The theme hides the title and a visible list of the lists on Home switches every source. */
     internal val ownLists get(): Boolean {
@@ -413,9 +446,22 @@ class WatchRow(private val a: MainActivity, line: LinearLayout?, internal val ti
         }
     }
 
-    /** What the row is called: its own name when mixed, else the source on show; Per channel adds an arrow to each other row. */
+    /** What the row is called: its own name when mixed, else the source on show; followDock names the focused dock app. */
     internal fun rowTitle(): String {
         with(a) {
+            if (followDock) {
+                val pkg = shownDockPkg ?: dockAppPkg
+                val name = pkg?.let { p -> apps.firstOrNull { it.pkg == p }?.label ?: appName(packageManager, emptyMap(), p) }
+                val first = watchList.firstOrNull()
+                val cwLabel = getString(R.string.continue_watching)
+                val channelLabel = first?.channel?.takeIf { !first.continueWatching && it.isNotBlank() }
+                return when {
+                    !name.isNullOrBlank() && channelLabel != null && !channelLabel.equals(name, ignoreCase = true) -> "$name · $channelLabel"
+                    !name.isNullOrBlank() -> "$cwLabel · $name"
+                    channelLabel != null -> channelLabel
+                    else -> cwLabel
+                }
+            }
             val cur = cardCurrent
             if (cardsMode() == ShowRows.MIXED || cur == null) return rowName()
             return cur.title
@@ -534,6 +580,25 @@ class WatchRow(private val a: MainActivity, line: LinearLayout?, internal val ti
     internal fun showWatchNext(cards: Cards) {
         val watchRow = host ?: return
         with(a) {
+            watchByApp = cards.byApp
+            if (followDock) {
+                // If data arrived before focus listener fired on cold start, resolve the focused dock tile now.
+                if (dockAppPkg == null) {
+                    val focused = a.currentFocus?.takeIf { a.homeApps.isDockTile(it) }
+                        ?: a.homeApps.entry()?.takeIf { a.homeApps.isDockTile(it) && (a.currentFocus == null || a.currentFocus?.parent === a.homeApps.host) }
+                    dockAppPkg = focused?.tag as? String
+                }
+                // Prefetch first posters across dock apps that have Continue Watching items (capped at 8).
+                val ahead = cards.byApp.values.flatMap { it.take(2).mapNotNull { p -> p.image } }.take(8)
+                if (view !is ThemeCards) for (uri in ahead) prefetchPoster(uri)
+                syncDockPadding()
+                applyDockShelf(animate = false)
+                retryPosters()
+                tell()
+                a.restoreHomeRef()
+                a.restoreCardScroll()
+                return
+            }
             val list = cards.list
             val key = ShowRows.stamp(cards.sources.map { it.key to it.title }, cards.current?.key, list.map { "${it.title}/${it.sub}/${it.progress}/${it.image}" })
             if (key == watchKey) { // unchanged: keep views (and focus) as they are, just fill in missing posters
@@ -605,12 +670,161 @@ class WatchRow(private val a: MainActivity, line: LinearLayout?, internal val ti
     /** "Icons" in the shows row: source marks in colour (true) or monochrome, apart from the app row's icon style. */
     internal fun cwColour() = with(a) { prefs.getBoolean("cw_colour", false) }
 
+    /** Anchors the dock row at the bottom of the body stack (no row visible below at rest) and places the CW shelf right above it. */
+    internal fun syncDockPadding() {
+        if (!followDock || !a.homeApps.dock) return
+        val appScroll = a.layout.appScroll ?: return
+        val dm = a.resources.displayMetrics
+        fun sp(v: Float) = android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP, v, dm)
+        val titleLineH = (sp(a.look.type.rowTitleSize.toFloat()) * 1.35f).toInt() + a.dp(8)
+        val titleGap = a.dp(a.look.space.titleGap)
+        val posterH = cardWidth(cardsAcross() - 1) / 2
+        val progressH = a.dp(8 + 3)
+        val cardTitleH = (sp(14f) * 1.35f).toInt() + a.dp(6)
+        val cardSubH = (sp(12f) * 1.35f).toInt() + a.dp(2)
+        val shelfH = titleLineH + titleGap + posterH + progressH + cardTitleH + cardSubH
+        val bodyH = appScroll.height
+        val dockTileH = a.homeApps.dockRowHeight()
+        val want = if (bodyH > 0 && dockTileH > 0) {
+            maxOf(a.dp(BLEED_TOP), bodyH - dockTileH - a.dp(DOCK_BAND_PAD_V + DOCK_BOTTOM_PAD_DP))
+        } else {
+            maxOf(a.dp(BLEED_TOP), shelfH + a.dp(DOCK_SHELF_GAP_DP + DOCK_BAND_PAD_V))
+        }
+        if (appScroll.paddingTop != want) {
+            appScroll.setPaddingRelative(appScroll.paddingStart, want, appScroll.paddingEnd, appScroll.paddingBottom)
+        }
+        shelfRestY = maxOf(0f, (want - a.dp(DOCK_BAND_PAD_V + DOCK_SHELF_GAP_DP) - shelfH).toFloat())
+        (scroll?.parent as? View)?.let { block ->
+            if (block.translationY != shelfRestY) block.translationY = shelfRestY
+        }
+    }
+
+    /** Updates which dock app's Continue Watching feed should appear above the dock. */
+    internal fun onDockFocusChanged(now: View?, immediate: Boolean = false) {
+        if (!followDock) return
+        if (now != null && (now === title || now.getTag(R.id.watchRow) is Prog)) return
+        if (now != null && a.homeApps.isDockTile(now)) {
+            val pkg = now.tag as? String
+            dockAppPkg = pkg
+            a.ui.removeCallbacks(dockSwitch)
+            if (immediate || (!shelfVisible && !watchByApp[pkg].isNullOrEmpty() && shownDockPkg == null)) {
+                applyDockShelf(animate = !immediate)
+            } else {
+                a.ui.postDelayed(dockSwitch, DOCK_SWITCH_MS)
+            }
+            return
+        }
+        if (now != null && (now.parent === a.homeApps.host || now.parent === a.layout.topBar || now === a.isl.cue)) {
+            dockAppPkg = null
+            a.ui.removeCallbacks(dockSwitch)
+            applyDockShelf(animate = true)
+        }
+    }
+
+    /** Fades out the top shelf while the user scrolls down into the app grid below the dock. */
+    internal fun onDockScroll(scrollY: Int) {
+        if (!followDock) return
+        val down = scrollY > a.dp(8)
+        if (down == shelfScrolledDown) return
+        shelfScrolledDown = down
+        a.ui.removeCallbacks(dockSwitch)
+        applyDockShelf(animate = true)
+    }
+
+    /** Ensures the dock app that published card [key] is selected in the shelf before restoring focus to it. */
+    internal fun revealCardFor(key: String) {
+        if (!followDock) return
+        val match = with(a) { watchByApp.entries.firstOrNull { (_, list) -> list.any { cardKey(it) == key } } } ?: return
+        dockAppPkg = match.key
+        shelfScrolledDown = false
+        applyDockShelf(animate = false)
+    }
+
+    /** Shows or hides the focused dock app's Continue Watching shelf above the dock without moving the dock. */
+    private fun applyDockShelf(animate: Boolean) {
+        val watchRow = host ?: return
+        val watchScroll = scroll ?: return
+        val watchTitle = title ?: return
+        if (!followDock || a.isDestroyed) return
+        with(a) {
+            val pkg = dockAppPkg
+            val items = if (!shelfScrolledDown && pkg != null) watchByApp[pkg].orEmpty() else emptyList()
+            if (items.isEmpty()) {
+                val hadFocus = watchRow.hasFocus() || watchTitle.hasFocus()
+                shelfVisible = false
+                watchRow.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                watchTitle.isFocusable = false
+                if (hadFocus) homeApps.entry()?.requestFocus()
+                val dropY = dp(8).toFloat()
+                if (animate && (watchScroll.visibility == View.VISIBLE || watchTitle.visibility == View.VISIBLE)) {
+                    watchTitle.animate().translationY(dropY).alpha(0f).setDuration(180).setInterpolator(MainActivity.DECELERATE)
+                        .withEndAction { if (!shelfVisible) watchTitle.visibility = View.INVISIBLE }.start()
+                    watchScroll.animate().translationY(dropY).alpha(0f).setDuration(180).setInterpolator(MainActivity.DECELERATE)
+                        .withEndAction { if (!shelfVisible) watchScroll.visibility = View.INVISIBLE }.start()
+                } else {
+                    watchTitle.animate().cancel(); watchTitle.translationY = dropY; watchTitle.alpha = 0f; watchTitle.visibility = View.INVISIBLE
+                    watchScroll.animate().cancel(); watchScroll.translationY = dropY; watchScroll.alpha = 0f; watchScroll.visibility = View.INVISIBLE
+                }
+                glass.kick(if (animate) 240 else 0)
+                return
+            }
+            val focusedKey = (currentFocus?.getTag(R.id.watchRow) as? Prog)?.let { cardKey(it) }
+            val focusedAt = watchRow.indexOfChild(currentFocus?.parent as? View)
+            val key = "dock|$pkg|" + items.joinToString("|") { "${it.title}/${it.sub}/${it.progress}/${it.image}" }
+            val changed = shownDockPkg != pkg || key != watchKey
+            val wasVisible = shelfVisible && watchScroll.visibility == View.VISIBLE
+            shelfVisible = true
+            watchRow.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            if (changed) {
+                shownDockPkg = pkg
+                watchKey = key
+                watchList = items
+                cardSources = emptyList()
+                cardCurrent = null
+                lastCard = null
+                selected = 0
+                watchRow.removeAllViews()
+                (watchScroll as? HorizontalScrollView)?.scrollTo(0, 0)
+                showTitle(fade = wasVisible && animate)
+                addCardsTo(3)
+                view?.reset()
+                watchRow.post { fitInk() }
+                ui.post { if (watchKey == key && shelfVisible) addCardsTo(CARDS_AHEAD - 1) }
+                if (focusedAt >= 0) {
+                    val at = items.indexOfFirst { cardKey(it) == focusedKey }.takeIf { it >= 0 } ?: focusedAt.coerceAtMost(items.lastIndex)
+                    addCardsTo(at)
+                    ((watchRow.getChildAt(at) as? ViewGroup)?.getChildAt(0))?.requestFocus()
+                }
+            } else {
+                showTitle(fade = false)
+            }
+            watchScroll.visibility = View.VISIBLE
+            watchTitle.visibility = titleVisibility(View.VISIBLE)
+            if (changed && animate && wasVisible) {
+                watchScroll.animate().cancel()
+                watchScroll.alpha = 0f
+                watchScroll.translationY = dp(6).toFloat()
+            } else if (!wasVisible && animate) {
+                watchScroll.translationY = dp(8).toFloat()
+                watchTitle.translationY = dp(8).toFloat()
+            }
+            watchTitle.rowSlide(0f, titleAlpha, animate)
+            watchScroll.rowSlide(0f, 1f, animate)
+            glass.kick(if (animate) 280 else 0)
+        }
+    }
+
     /**
      * Puts the bottom row where "Show row" wants it. The row is built once and only slides (translationY
      * on a layer), so the move costs no layout or redraw, even on a slow TV. The app row's drop into the
      * row's place is the layout's business: [settleAppsRow] moves it here, from the same call.
      */
     internal fun placeRow(animate: Boolean) {
+        if (followDock) {
+            syncDockPadding()
+            applyDockShelf(animate)
+            return
+        }
         val watchRow = host ?: return
         val watchScroll = scroll ?: return
         val watchTitle = title ?: return

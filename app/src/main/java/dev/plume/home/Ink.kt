@@ -95,6 +95,7 @@ internal fun MainActivity.fitInk(fade: Boolean = true) {
     // tile over a dark wallpaper a light theme's near-black mark would vanish. Child 0 is the mark in every
     // tile layout; banner tiles carry no tag and keep their own picture.
     val appHost = homeApps.host
+    (appHost as? DockGridLayout)?.paintBand(dark, appsInk, dp(look.shape.tileRadius))
     if (appHost != null) for (i in 0 until appHost.childCount) {
         val tile = appHost.getChildAt(i) as? ViewGroup
         // An app line: its name and mono mark follow the row's adaptive ink.

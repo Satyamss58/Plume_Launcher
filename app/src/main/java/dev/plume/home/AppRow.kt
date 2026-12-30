@@ -180,6 +180,8 @@ class AppRow(private val a: MainActivity, internal val host: ViewGroup?, private
     private val paged = rows != null
     /** `apps.all`: the first [kept] tiles are the apps on Home, which can be moved and taken out; the rest follow by name. */
     internal val all = appsNode?.all == true
+    /** `apps.dock`: row 0 sits inside a rounded translucent dock band, with the rest of the apps directly below. */
+    internal val dock = appsNode?.dock == true
     internal var kept = 0
         private set
     /** The row on show, or in a grid the row of the last app, from 0; else it stays 0. */
@@ -210,7 +212,8 @@ class AppRow(private val a: MainActivity, internal val host: ViewGroup?, private
 
     init {
         if (items == Items.ROW) a.layout.content?.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitCards() }
-        if (host != null) scroll?.addOnLayoutChangeListener { view, left, _, right, _, oldLeft, _, oldRight, _ ->
+        if (host != null) scroll?.addOnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (dock && bottom - top != oldBottom - oldTop) a.homeCards.syncDockPadding()
             // Not mid-move: a rebuild would drop the grabbed tile.
             if (!editing && right - left != oldRight - oldLeft && view.width > view.paddingLeft + view.paddingRight) {
                 // Row tiles bake the row scale (from the base width) into their insides: a new base needs a rebuild.
@@ -315,19 +318,39 @@ class AppRow(private val a: MainActivity, internal val host: ViewGroup?, private
         if (custom && before != null && before.parent === host) a.parts?.itemFocus(before, false, false)
     }
 
+    /** Whether [v] sits in row 0 of a dock grid. */
+    internal fun isDockTile(v: View): Boolean =
+        dock && host?.let { v.parent === it && it.indexOfChild(v) in 0 until columns } == true
+
+    /** Current height of one dock row tile in px, for anchoring the dock at the bottom with no row showing below it. */
+    internal fun dockRowHeight(): Int {
+        first()?.layoutParams?.height?.takeIf { it > 0 }?.let { return it }
+        return if (!custom && isBannerStyle(iconStyle())) itemWidth(columns - 1) * 9 / 16 else a.dp(76)
+    }
+
     /** Rule 1 inside the row: Left and Right step it, and focus stays on the row's first and last tile. */
     internal fun step(v: View, key: Int): View? {
         val appRow = host ?: return null
-        val at = appStep(appRow.indexOfChild(v), key, appRow.childCount, items, columns, paged)
+        val index = appRow.indexOfChild(v)
+        val at = appStep(index, key, appRow.childCount, items, columns, paged)
         // Right on the last tile stays, and that is settled here. Left to the row's edge instead, a box would claim the
         // key first: the geometry leaves this row out of its candidates, so from a last tile that lies under the top
         // bar's right end focus would jump up to the bar.
-        if (items == Items.ROW && key == KeyEvent.KEYCODE_DPAD_RIGHT && at < 0) return v
+        if ((items == Items.ROW || dock) && key == KeyEvent.KEYCODE_DPAD_RIGHT && at < 0) return v
         return if (at < 0) null else appRow.getChildAt(at)
     }
 
     /** Whether [v] is the last tile of a grid. */
     internal fun endsGrid(v: View) = items == Items.GRID && host?.let { v.parent === it && it.indexOfChild(v) == it.childCount - 1 } == true
+
+    private fun dockAppBox(): Box? {
+        if (appTileCount() == 0) return null
+        val s = a.layout.appScroll ?: return null
+        val b = viewBox(s) ?: return null
+        val top = b.top + maxOf(0, s.paddingTop - s.scrollY)
+        return Box(b.left + s.paddingLeft, top, b.right - s.paddingRight, b.bottom - s.paddingBottom)
+            .takeIf { it.width > 0 && it.height > 0 }
+    }
 
     /** How many tiles one row of a paged apps row holds: a full box, or as many of the theme's own fixed ones as fit. */
     private fun pageSize() = fixedWidth()?.let { fitAcross(gridWidth(), it, a.dp(a.look.space.gridGap), Int.MAX_VALUE) } ?: rowTiles()
@@ -366,7 +389,7 @@ class AppRow(private val a: MainActivity, internal val host: ViewGroup?, private
     /** §4.5's apps row: its scroller's content (less the focus-lift bleed) is the box, and its own edges stay on Left and Down. */
     internal fun stop() = Stop<View>(
         id = a.component(Component.APPS)?.name ?: APPS_ID,
-        box = { contentBox(a.layout.appScroll)?.takeIf { appTileCount() > 0 } },
+        box = { if (dock) dockAppBox() else contentBox(a.layout.appScroll)?.takeIf { appTileCount() > 0 } },
         entry = { _, _ -> entry() },
         owns = { v -> v.parent === host },
         step = { v, key -> step(v, key) },
@@ -488,7 +511,7 @@ class AppRow(private val a: MainActivity, internal val host: ViewGroup?, private
                         this.width = itemWidth(i % columns)
                         height = tileH
                         if (i % columns != 0) marginStart = gap
-                        if (i >= columns) topMargin = itemGap()
+                        if (i >= columns) topMargin = if (dock && i < columns * 2) dp(DOCK_BAND_PAD_V + DOCK_BELOW_GAP) else itemGap()
                     }
                 }
                 appRow.addView(t, params)
@@ -515,9 +538,14 @@ class AppRow(private val a: MainActivity, internal val host: ViewGroup?, private
                 ?: pendingHomeRef?.takeIf { it.group == Component.APPS.storedName }?.let { viewFor(it.key) }
                 ?: tiles[minOf(page, tiles.lastIndex / columns) * columns]
             turnTo(appRow.indexOfChild(lastApp ?: back) / columns)
-            if (takeFocus) (tiles.firstOrNull { it.tag == focusedTag } ?: back).requestFocus()
+            val focusTarget = if (takeFocus) tiles.firstOrNull { it.tag == focusedTag } ?: back else null
+            focusTarget?.requestFocus()
             building = false
             startFocus()
+            if (dock) {
+                homeCards.syncDockPadding()
+                homeCards.onDockFocusChanged(currentFocus ?: focusTarget ?: entry(), immediate = true)
+            }
             restoreAppScroll() // a recreate's saved apps scroll lands once the tiles exist, focus ref or not
             parts?.changed("apps")
             if (!prefs.getBoolean("tip_move", false)) {

@@ -85,4 +85,58 @@ class WatchTest {
             source("x") to rows(prog("x1", "x", image = null), prog("x2", "x"))), emptySet(), null)
         assertEquals(listOf("img/x2"), cards.ahead)
     }
+
+    @Test fun appCardsGroupsByPackageAndRespectsOffAndDeduplicates() {
+        val watchNext = listOf(
+            90L to prog("n1", "netflix"),
+            80L to prog("p1", "plex"),
+            70L to prog("n2", "netflix"),
+            60L to Prog("no-pkg", "", 0, "img/no", "open/no", null),
+        )
+        val channels = listOf(
+            85L to prog("n1 dup", "netflix", intent = "open/n1"),
+            75L to prog("s1", "stremio"),
+            65L to prog("p2", "plex"),
+        )
+        val grouped = appCards(watchNext, channels, off = setOf("plex"))
+        assertEquals(listOf("n1", "n2"), grouped["netflix"]?.map { it.title })
+        assertEquals(listOf("s1"), grouped["stremio"]?.map { it.title })
+        assertEquals(listOf("p2"), grouped["plex"]?.map { it.title }) // channel survives even when Watch Next is off
+        assertEquals(null, grouped["missing"])
+    }
+
+    @Test fun appCardsKeepsFullPerAppListWithoutMixedRowCap() {
+        val netflix = (1..25).map { (100L - it) to prog("n$it", "netflix") }
+        val stremio = (1..5).map { (50L - it) to prog("s$it", "stremio") }
+        val grouped = appCards(netflix, stremio, emptySet())
+        assertEquals(ROW_CARDS, grouped["netflix"]?.size)
+        assertEquals(listOf("s1", "s2", "s3", "s4", "s5"), grouped["stremio"]?.map { it.title })
+    }
+
+    @Test fun appCardsPutsContinueWatchingAheadOfPreviewSuggestions() {
+        val channels = listOf(
+            999L to Prog("Suggestion", "", 0, "img/s", "open/s", "youtube", continueWatching = false, channel = "Recommended"),
+            100L to Prog("Resume", "", 40, "img/r", "open/r", "youtube", continueWatching = true),
+        )
+        val grouped = appCards(emptyList(), channels, emptySet())
+        assertEquals(listOf("Resume", "Suggestion"), grouped["youtube"]?.map { it.title })
+    }
+
+    @Test fun channelRankAndYoutubeFilterMatchCaenOS() {
+        assertEquals(0, channelRank("Continue Watching"))
+        assertEquals(1, channelRank("Subscriptions"))
+        assertEquals(1, channelRank("Any", "https://youtube.com/feed/subscriptions"))
+        assertEquals(2, channelRank("On Deck"))
+        assertEquals(3, channelRank("Trending"))
+        assertEquals(true, isYoutubeMusicTopic("com.google.android.youtube.tv", "https://youtube.com/topic/music"))
+        assertEquals(false, isYoutubeMusicTopic("com.google.android.youtube.tv", "https://youtube.com/feed/subscriptions"))
+        assertEquals(false, isYoutubeMusicTopic("com.netflix.ninja", "https://example.com/topic/music"))
+    }
+
+    @Test fun programSubtitleFallsBackToEpisodeTitleAndDescription() {
+        assertEquals("S1 E2 - 12m left", programSubtitle("S1 E2", "Pilot", "Desc", "12m left", "Show"))
+        assertEquals("Pilot - 12m left", programSubtitle(null, "Pilot", "Desc", "12m left", "Show"))
+        assertEquals("Desc", programSubtitle(null, "Show", "Desc", null, "Show"))
+        assertEquals("", programSubtitle(null, "Show", "Show", null, "Show"))
+    }
 }

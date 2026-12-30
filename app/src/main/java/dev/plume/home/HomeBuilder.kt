@@ -1,8 +1,12 @@
 package dev.plume.home
 
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
@@ -202,10 +206,10 @@ internal object HomeBuilder {
             // AUTO_COLUMNS (0) is not a GridLayout count: AppRow.renderApps sets the real one.
             // Icon-size columns keep the box's top.
             Items.COLUMN, Items.GRID -> verticalAppsBlock(ctx, node.columns?.takeIf { it > 0 } ?: 1, room,
-                bleed = if (node.iconSize != null) 0 else BLEED_TOP)
+                bleed = if (node.iconSize != null) 0 else BLEED_TOP, dock = node.dock)
             else -> appsBlock(ctx, space.gridGap, room, node.paged)
         }
-        Component.CARDS -> cardsBlock(ctx, space, room)
+        Component.CARDS -> cardsBlock(ctx, space, room, followDock = node.followDock)
         Component.CUE -> LinearLayout(ctx).apply {
             id = R.id.cue
             orientation = LinearLayout.VERTICAL
@@ -318,7 +322,7 @@ internal object HomeBuilder {
         })
     }
 
-    private fun verticalAppsBlock(ctx: Context, columns: Int, room: Insets, bleed: Int): View = LinearLayout(ctx).apply {
+    private fun verticalAppsBlock(ctx: Context, columns: Int, room: Insets, bleed: Int, dock: Boolean = false): View = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
         clipChildren = false
         clipToPadding = false
@@ -347,13 +351,14 @@ internal object HomeBuilder {
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
                     val block = view.parent as ViewGroup
-                    outline.setRect(0, -ctx.dp(room.top) - view.top, view.width, block.height - view.top + ctx.dp(room.bottom))
+                    val bottom = block.height - view.top + if (dock) 0 else ctx.dp(room.bottom)
+                    outline.setRect(0, -ctx.dp(room.top) - view.top, view.width, bottom)
                 }
             }
             clipToOutline = true
             isVerticalScrollBarEnabled = false
             setPaddingRelative(ctx.dp(BLEED_SIDE), ctx.dp(bleed), ctx.dp(BLEED_SIDE), ctx.dp(bleed))
-            addView(GridLayout(ctx).apply {
+            addView((if (dock) DockGridLayout(ctx) else GridLayout(ctx)).apply {
                 id = R.id.appRow
                 columnCount = columns
                 clipChildren = false
@@ -365,7 +370,7 @@ internal object HomeBuilder {
         })
     }
 
-    private fun cardsBlock(ctx: Context, space: Space, room: Insets): View = LinearLayout(ctx).apply {
+    private fun cardsBlock(ctx: Context, space: Space, room: Insets, followDock: Boolean = false): View = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
         clipChildren = false
         clipToPadding = false
@@ -379,7 +384,7 @@ internal object HomeBuilder {
             visibility = View.GONE
         }, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = ctx.dp(10) })
+        ).apply { topMargin = if (followDock) 0 else ctx.dp(10) })
         // The scroller pads 24 dp above its cards for the focus lift; the title gap is what shows above the cards.
         addView(scroller(ctx, R.id.watchScroll, top = space.titleGap - BLEED_TOP, gone = true, gap = space.gridGap, room = room).apply {
             addView(LinearLayout(ctx).apply {
@@ -388,5 +393,70 @@ internal object HomeBuilder {
                 clipChildren = false
             }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         })
+    }
+}
+
+/** Outward side padding of the dock band in dp; fits inside [BLEED_SIDE] so columns align pixel-for-pixel with the grid below. */
+internal const val DOCK_BAND_PAD_H = 10
+
+/** Vertical padding inside the dock band above and below row 0, in dp. */
+internal const val DOCK_BAND_PAD_V = 8
+
+/** Extra space below the dock band bottom edge inside the body stack at rest, in dp. */
+internal const val DOCK_BOTTOM_PAD_DP = 4
+
+/** Visible gap between the bottom of the dock band and row 1 below it; keeps row 1 completely hidden at rest. */
+internal const val DOCK_BELOW_GAP = 40
+
+/**
+ * A [GridLayout] whose first row is visually grouped inside a rounded translucent dock band, matching the Apple TV /
+ * CleanYourTV dock pattern while keeping every tile as a direct child so reordering, menus, and focus restore stay unchanged.
+ */
+internal class DockGridLayout(ctx: Context) : GridLayout(ctx) {
+    private val band = RectF()
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = ctx.dp(1).coerceAtLeast(1).toFloat()
+    }
+    private val padH = ctx.dp(DOCK_BAND_PAD_H).toFloat()
+    private val padV = ctx.dp(DOCK_BAND_PAD_V).toFloat()
+    private var radius = ctx.dp(16).toFloat()
+
+    init {
+        setWillNotDraw(false)
+        paintBand(dark = true, ink = Color.WHITE, tileRadiusPx = ctx.dp(8))
+    }
+
+    fun paintBand(dark: Boolean, ink: Int, tileRadiusPx: Int) {
+        val lightOnDark = dark || Color.luminance(ink) > 0.5f
+        fill.color = if (lightOnDark) 0x22FFFFFF else 0x66FFFFFF
+        stroke.color = if (lightOnDark) 0x30FFFFFF else 0x22000000
+        radius = (tileRadiusPx + context.dp(8)).toFloat()
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val dockCount = minOf(columnCount.coerceAtLeast(1), childCount)
+        if (dockCount > 0) {
+            var l = Int.MAX_VALUE
+            var t = Int.MAX_VALUE
+            var r = Int.MIN_VALUE
+            var b = Int.MIN_VALUE
+            for (i in 0 until dockCount) {
+                val c = getChildAt(i)
+                if (c.visibility == View.GONE || c.width <= 0 || c.height <= 0) continue
+                l = minOf(l, c.left)
+                t = minOf(t, c.top)
+                r = maxOf(r, c.right)
+                b = maxOf(b, c.bottom)
+            }
+            if (l < r && t < b) {
+                band.set(l - padH, t - padV, r + padH, b + padV)
+                canvas.drawRoundRect(band, radius, radius, fill)
+                canvas.drawRoundRect(band, radius, radius, stroke)
+            }
+        }
+        super.onDraw(canvas)
     }
 }

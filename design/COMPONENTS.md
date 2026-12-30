@@ -231,6 +231,7 @@ the existing column behaviour.
 | `apps.items` | `row`, `column`, `grid` | `row` | — | — |
 | `apps.columns` | 1–10 or `"auto"` (at most 8); required with `grid`, refused otherwise | — | — | — |
 | `apps.all` | `true`, `false`: also the apps not kept on Home, by name, after those that are; they cannot be moved or taken out | `false` | — | — |
+| `apps.dock` | `true`, `false`; `grid` only: row 0 sits inside a rounded translucent dock band, with remaining apps directly below | `false` | — | — |
 | `apps.iconSize` | Whole number 32–128 dp; `column` only, refused otherwise | none (76 dp tiles) | — | No |
 | `apps.rowSize` | `standard`, `large`, `largest`; row or icon-size column banners | `standard` | `row_size` | Yes |
 | `apps.align` | `left`, `centre`, `right`; only row | `left` | `row_align` | Yes |

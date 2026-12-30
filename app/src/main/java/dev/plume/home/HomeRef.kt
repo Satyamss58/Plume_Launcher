@@ -126,10 +126,13 @@ internal fun MainActivity.restoreHomeRef() {
     restoreCardScroll()
     if (settingsScrim.visibility == View.VISIBLE) restoreSettingsFocus()
     val ref = pendingHomeRef ?: return if (startFocus()) Unit else firstPartFocus()
-    if (ref.group == Component.CARDS.storedName && homeCards.watchKey == null) return
+    if (ref.group == Component.CARDS.storedName && homeCards.watchKey == null && !homeCards.followDock) return
+    if (ref.group == Component.CARDS.storedName && homeCards.followDock && homeCards.watchByApp.isEmpty()) return
     pendingHomeRef = null
     // A revealed "down" cards row is hidden again in a fresh layout: show it before its card can take focus.
-    if (ref.group == Component.CARDS.storedName && homeCards.overlay && homeCards.rowShow() == "down") {
+    if (ref.group == Component.CARDS.storedName && homeCards.followDock) {
+        homeCards.revealCardFor(ref.key)
+    } else if (ref.group == Component.CARDS.storedName && homeCards.overlay && homeCards.rowShow() == "down") {
         homeCards.rowOut = true
         homeCards.placeRow(animate = false)
     }

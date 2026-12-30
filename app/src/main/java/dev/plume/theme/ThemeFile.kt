@@ -1284,11 +1284,15 @@ internal object ThemeFile {
                 if (iconSize != null) fail("${key}item is not allowed with iconSize")
                 item(it, key, depth)
             }
+            val dock = given(json, "dock", "${key}dock")?.let {
+                if (items != Items.GRID) fail("${key}dock is only allowed when items is \"grid\"")
+                bool(it, "${key}dock")
+            } ?: false
             if (items != Items.ROW) {
-                val rowSizeOk = items == Items.COLUMN && iconSize != null
+                val rowSizeOk = (items == Items.COLUMN && iconSize != null) || dock
                 for (property in listOf("rowSize", "align")) {
                     if (present(json, property) && !(property == "rowSize" && rowSizeOk))
-                        fail("$key$property is only allowed when items is \"row\"" + if (property == "rowSize") " or an icon-size column" else "")
+                        fail("$key$property is only allowed when items is \"row\"" + if (property == "rowSize") ", dock, or an icon-size column" else "")
                 }
             }
             val result = node.copy(
@@ -1301,6 +1305,7 @@ internal object ThemeFile {
                 item = item,
                 paged = paged,
                 all = given(json, "all", "${key}all")?.let { bool(it, "${key}all") } ?: false,
+                dock = dock,
             )
             if (items == Items.ROW) {
                 // A weight under a row bounds the rendered width (the engine sets 0 + weight), so it
@@ -1329,6 +1334,7 @@ internal object ThemeFile {
             val item = given(json, "item", "${key}item")?.let { item(it, key, depth, show = true, layers = items == Items.LAYERS) }
             val view = given(json, "view", "${key}view")?.let { choice(it, "${key}view", ThemeSchema.CARDS_VIEWS) }
             if (item != null && view == "carousel") fail("${key}view cannot be \"carousel\" with an item")
+            val followDock = given(json, "followDock", "${key}followDock")?.let { bool(it, "${key}followDock") } ?: false
             return node.copy(
                 items = items,
                 item = item,
@@ -1343,6 +1349,7 @@ internal object ThemeFile {
                 drop = drop,
                 title = given(json, "title", "${key}title")?.let { bool(it, "${key}title") },
                 view = view,
+                followDock = followDock,
             )
         }
 

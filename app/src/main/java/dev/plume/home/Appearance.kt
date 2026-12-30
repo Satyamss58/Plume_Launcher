@@ -18,6 +18,7 @@ import dev.plume.home.rimCard
 import dev.plume.home.sunPlace
 import dev.plume.home.tile
 import dev.plume.ui.GLASS_GREY
+import dev.plume.ui.dp
 import dev.plume.ui.lookOf
 import java.util.Calendar
 import dev.plume.wallpaper.applyGlass
@@ -100,4 +101,5 @@ internal fun MainActivity.applyTheme(mode: Boolean = modeNow()) {
     layout.vpnIndicator?.setColorFilter(iconInk)
     watchInk = fg
     appsInk = fg
+    (layout.appRow as? DockGridLayout)?.paintBand(mode, appsInk, dp(look.shape.tileRadius))
 }

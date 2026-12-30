@@ -20,9 +20,11 @@ class ChildRoomTest {
 
     @Test fun classicScrollersGetTheirSideRoomFromTheRootPadding() {
         val root = layoutOf("classic")
-        assertEquals(Insets(27, 48, 32, 48), root.padding)
-        assertEquals(Insets(0, 48, 0, 48), childRoom(root, Insets.ZERO, 2))
-        assertEquals(Insets(0, 48, 32, 48), childRoom(root, Insets.ZERO, 3))
+        assertEquals(Insets(24, 48, 24, 48), root.padding)
+        val bodyRoom = childRoom(root, Insets.ZERO, 1)
+        assertEquals(Insets(0, 48, 24, 48), bodyRoom)
+        assertEquals(Insets(0, 48, 24, 48), childRoom(root.children[1], bodyRoom, 0))
+        assertEquals(Insets(0, 48, 24, 48), childRoom(root.children[1], bodyRoom, 1))
     }
 
     @Test fun railColumnsAreSplitByTheRowGapAndTheCardsBleedIntoIt() {

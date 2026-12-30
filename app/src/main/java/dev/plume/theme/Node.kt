@@ -28,8 +28,8 @@ internal enum class NodeType {
 internal enum class Component(val keys: Set<String>) {
     CLOCK(setOf("size", "face")),
     TOP_BAR(setOf("order", "focus")),
-    APPS(setOf("items", "columns", "iconSize", "rowSize", "align", "names", "item", "paged", "all")),
-    CARDS(setOf("show", "rows", "drop", "title", "view", "item", "items", "layers", "loop", "motion", "cover", "coverCrop")),
+    APPS(setOf("items", "columns", "iconSize", "rowSize", "align", "names", "item", "paged", "all", "dock")),
+    CARDS(setOf("show", "rows", "drop", "title", "view", "item", "items", "layers", "loop", "motion", "cover", "coverCrop", "followDock")),
     CUE(emptySet()),
     ;
 
@@ -148,6 +148,10 @@ internal data class Node(
     val paged: Boolean = false,
     /** Apps only: after the apps kept on Home come all others that All apps lists, by name. */
     val all: Boolean = false,
+    /** Apps in a grid only: row 0 sits inside a subtle dock band, with the remaining apps directly below. */
+    val dock: Boolean = false,
+    /** Cards only: show the focused dock app's Continue Watching feed above the dock, hidden when it has none. */
+    val followDock: Boolean = false,
     /** The theme gave this node's id (else [name] is a default). */
     val fixedId: Boolean = false,
 ) {
@@ -205,7 +209,7 @@ internal enum class Prop(val component: Component, val jsonKey: String, val pref
     }
 
     fun appliesTo(node: Node?): Boolean = node != null && node.component == component && when (this) {
-        ROW_SIZE -> node.items == Items.ROW || node.items == null || (node.items == Items.COLUMN && node.iconSize != null)
+        ROW_SIZE -> node.items == Items.ROW || node.items == null || node.dock || (node.items == Items.COLUMN && node.iconSize != null)
         ROW_ALIGN -> node.items == Items.ROW || node.items == null
         CARDS_DROP -> node.parent == NodeType.ROW || node.parent == NodeType.COLUMN
         else -> true
